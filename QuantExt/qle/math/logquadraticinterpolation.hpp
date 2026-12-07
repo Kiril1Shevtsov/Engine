@@ -86,7 +86,8 @@
                  xBegin, xEnd, yBegin,
                  x_mul_, x_offset_, y_mul_, y_offset_, skip_);
          }
-         static const bool global = false;
+         // The spline changes on earlier intervals when a pillar is added.
+         static const bool global = true;
          static const Size requiredPoints = 2;
          Real x_mul_;
          Real x_offset_;

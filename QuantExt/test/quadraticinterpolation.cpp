@@ -17,7 +17,9 @@
  #include "toplevelfixture.hpp"
  #include <boost/test/unit_test.hpp>
  #include <ql/termstructures/yield/discountcurve.hpp>
+ #include <ql/termstructures/yield/piecewiseyieldcurve.hpp>
  #include <qle/math/logquadraticinterpolation.hpp>
+ #include <qle/termstructures/iterativebootstrap.hpp>
 
  #include <boost/make_shared.hpp>
 
@@ -133,6 +135,90 @@
          BOOST_CHECK_CLOSE(q(i, true), curve.discount(i, true), 0.0001);
      }
  }
+ BOOST_AUTO_TEST_CASE(testLongDiscountGrid) {
+     // A linear discount curve is reproduced by a natural cubic, including
+     // the interval from D(0) = 1 to the first quote. Exercise both choices
+     // of whether to include the reference date among interpolation points.
+     const Date today(30, December, 2020);
+     const Actual365Fixed dc;
+     std::vector<Date> dates{today};
+     std::vector<Real> discounts{1.0};
+     for (Size i = 1; i <= 240; ++i) {
+         dates.push_back(today + Period(i, Months));
+         discounts.push_back(1.0 - 0.02 * dc.yearFraction(today, dates.back()));
+     }
+     for (bool excludeT0 : {false, true}) {
+         InterpolatedDiscountCurve<Quadratic> curve(
+             dates, discounts, dc, Quadratic(1, 0, 1, -1),
+             YieldTermStructure::Extrapolation::ContinuousForward, excludeT0);
+         for (Size i = 0; i < dates.size(); ++i)
+             BOOST_CHECK_SMALL(curve.discount(dates[i]) - discounts[i], 1.0e-13);
+         for (Size i = 1; i <= 100; ++i) {
+             Real t = 0.197 * i;
+             BOOST_CHECK_SMALL(curve.discount(t) - (1.0 - 0.02 * t), 1.0e-12);
+         }
+     }
+ }
+
+ BOOST_AUTO_TEST_CASE(testSplineDerivativesAndLinearTail) {
+     // On [0,1] take s(t)=t^3; on [1,2] subtract 2(t-1)^3.
+     // The curvatures are 0 at 0 and 2 and match at 1. Beyond 2
+     // the old multiplier representation extends the tangent line.
+     std::vector<Real> x{0.5, 1.0}, y{1.0 / 3.0, 2.0};
+     QuadraticInterpolation q(x.begin(), x.end(), y.begin(), 2, 0, 3, 0);
+     for (Real t : {0.0, 0.375, 1.0, 1.25, 1.875, 2.0, 2.5}) {
+         const Real u = std::max(t - 1.0, 0.0);
+         const Real value = t < 2.0 ? t*t*t - 2*u*u*u : 6.0 + 6.0*(t - 2.0);
+         const Real first = t < 2.0 ? 3*t*t - 6*u*u : 6.0;
+         const Real second = t < 2.0 ? 6*t - 12*u : 0.0;
+         BOOST_CHECK_SMALL(q(t/2, true) - value/3, 1.0e-13);
+         BOOST_CHECK_SMALL(q.derivative(t/2, true) - 2*first/3, 1.0e-13);
+         BOOST_CHECK_SMALL(q.secondDerivative(t/2, true) - 4*second/3, 1.0e-13);
+     }
+     // Zero and collinear transformed ordinates are not singular.
+     y[0] = y[1] = 0.0;
+     q.update();
+     BOOST_CHECK_SMALL(q(0.75), 1.0e-13);
+     BOOST_CHECK_SMALL(q.derivative(0.75), 1.0e-13);
+     BOOST_CHECK_SMALL(q.secondDerivative(0.75), 1.0e-13);
+ }
+
+ namespace {
+ // A bond paying one unit at maturity and a coupon six months earlier.
+ // Its price depends on interpolation between pillars, not just at pillars.
+ class CouponHelper : public BootstrapHelper<YieldTermStructure> {
+   public:
+     CouponHelper(const Date& reference, const Date& maturity, Real price)
+         : BootstrapHelper<YieldTermStructure>(price), couponDate_(maturity - 182) {
+         earliestDate_ = reference;
+         latestDate_ = maturityDate_ = latestRelevantDate_ = pillarDate_ = maturity;
+     }
+     Real impliedQuote() const override {
+         return termStructure_->discount(maturityDate_) + 0.4 * termStructure_->discount(couponDate_);
+     }
+   private:
+     Date couponDate_;
+ };
+
+ template <class Interpolator>
+ void checkGlobalBootstrap(const Interpolator& interpolation) {
+     const Date today(30, December, 2020);
+     std::vector<ext::shared_ptr<BootstrapHelper<YieldTermStructure>>> helpers;
+     for (const auto& [year, price] : std::vector<std::pair<int, Real>>{{1, 1.36}, {2, 1.28}, {3, 1.25}})
+         helpers.push_back(ext::make_shared<CouponHelper>(today, today + 365 * year, price));
+     PiecewiseYieldCurve<Discount, Interpolator, QuantExt::IterativeBootstrap> curve(
+         today, helpers, Actual365Fixed(), interpolation);
+     curve.discount(today + 1095);
+     for (const auto& helper : helpers)
+         BOOST_CHECK_SMALL(helper->quoteError(), 1.0e-10);
+ }
+ }
+
+ BOOST_AUTO_TEST_CASE(testGlobalBootstrapRepricesEarlierHelpers) {
+     checkGlobalBootstrap(Quadratic(1, 0, 1, -1));
+     checkGlobalBootstrap(LogQuadratic(1, 0, -1));
+ }
+
  BOOST_AUTO_TEST_SUITE_END()
 
  BOOST_AUTO_TEST_SUITE_END()

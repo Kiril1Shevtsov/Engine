@@ -22,7 +22,7 @@
  #define quantext_quadratic_interpolation_hpp
 
  #include <ql/math/interpolation.hpp>
- #include <ql/math/matrix.hpp>
+ #include <ql/math/interpolations/cubicinterpolation.hpp>
  #include <vector>
 
  namespace QuantExt {
@@ -46,6 +46,8 @@
                                 Real x_mul = 1, Real x_offset = 0,
                                 Real y_mul = 1, Real y_offset = 0,
                                 Size skip = 0) {
+             QL_REQUIRE(xEnd - xBegin > 0 && skip < static_cast<Size>(xEnd - xBegin),
+                        "not enough points after skipping " << skip << " pillars");
              impl_ = ext::shared_ptr<Interpolation::Impl>(new
                  detail::QuadraticInterpolationImpl<I1,I2>(
                      xBegin + skip, xEnd, yBegin + skip,
@@ -88,7 +90,8 @@
                  xBegin, xEnd, yBegin,
                  x_mul_, x_offset_, y_mul_, y_offset_, skip_);
          }
-         static const bool global = false;
+         // The spline changes on earlier intervals when a pillar is added.
+         static const bool global = true;
          static const Size requiredPoints = 1;
          Real x_mul_;
          Real x_offset_;
@@ -111,103 +114,69 @@
                                         Real y_offset = 0)
              : Interpolation::templateImpl<I1,I2>(xBegin, xEnd, yBegin,
                                                   Quadratic::requiredPoints),
-               n_(static_cast<int>(xEnd-xBegin)),
-               x_mul_(x_mul), x_offset_(x_offset),
-               y_mul_(y_mul), y_offset_(y_offset),
-               x_(std::vector<Real>(n_)),
-               y_(std::vector<Real>(n_+1)),
-               lambdas_(std::vector<Real>(n_)) {}
+               x_mul_(x_mul), x_offset_(x_offset), y_mul_(y_mul), y_offset_(y_offset) {}
+
              std::vector<Real> lambdas() const {
-                 return lambdas_;
+                 // lambda_0 is the initial slope. The other multipliers are the
+                 // jumps in the third derivative, including the jump to a linear tail.
+                 const auto& c = spline_->cCoefficients();
+                 std::vector<Real> result(c.size() + 1);
+                 result.front() = spline_->aCoefficients().front();
+                 for (Size i = 1; i < c.size(); ++i)
+                     result[i] = 6.0 * (c[i] - c[i-1]);
+                 result.back() = -6.0 * c.back();
+                 return result;
              }
+
              void update() override {
-
-                 for(Size i=0; i < n_; ++i) {
-                     x_[i] = this->xBegin_[i] * x_mul_ + x_offset_;
-                     y_[i] = this->yBegin_[i] * y_mul_ + y_offset_;
+                 QL_REQUIRE(x_mul_ > 0.0 && y_mul_ != 0.0, "invalid quadratic interpolation scale");
+                 Size n = this->xEnd_ - this->xBegin_;
+                 Real first = *this->xBegin_ * x_mul_ + x_offset_;
+                 QL_REQUIRE(first >= 0.0, "negative initial transformed abscissa " << first);
+                 // The truncated-power representation has an implicit (0,0)
+                 // knot in transformed coordinates unless the origin is supplied.
+                 Size offset = first > 0.0 ? 1 : 0;
+                 QL_REQUIRE(n + offset >= 2, "quadratic interpolation requires a positive-time pillar");
+                 x_.resize(n + offset);
+                 y_.resize(n + offset);
+                 if (offset)
+                     x_[0] = y_[0] = 0.0;
+                 for (Size i = 0; i < n; ++i) {
+                     x_[offset + i] = this->xBegin_[i] * x_mul_ + x_offset_;
+                     y_[offset + i] = this->yBegin_[i] * y_mul_ + y_offset_;
+                     QL_REQUIRE(i == 0 || x_[offset + i] > x_[offset + i - 1],
+                                "quadratic interpolation requires strictly increasing abscissae");
                  }
-                 y_[n_] = 0;
-
-                 // Return if x <= 0 or y = 0
-                 // Error will be thrown when calling value or
-                 // derivative functions
-                 for(Size i=0; i < n_; ++i) {
-                     if(x_[i] <= 0 || QuantLib::close_enough(y_[i], 0.0)) {
-                         p_ = Null<Real>();
-                         return;
-                     }
-                 }
-
-                 Matrix q(n_+1, n_+1, 0.0);
-                 for(Size i=0; i<n_; ++i) {
-                     q[i][0] = q[n_][i+1] = x_[i];
-
-                     for(Size j=0; j<i; ++j) {
-                         q[i][j+1] += std::pow(x_[i] - x_[j], 3) / 6.0;
-                     }
-                     Time t = -std::pow(x_[i], 3) / 6.0;
-                     for(Size j=1; j<n_+1; ++j) {
-                         q[i][j] += t;
-                     }
-                 }
-                 Matrix q_inv = QuantLib::inverse(q);
-                 Array l(y_.begin(), y_.end());
-
-                 Array lambdaArray = q_inv * l;
-                 lambdas_ = std::vector<Real>(lambdaArray.begin(),
-                                              lambdaArray.end());
-
-                 p_ = 0;
-                 for(Size i=1; i < n_+1; ++i) {
-                     p_ += lambdaArray[i];
-                 }
+                 // In the original basis the curvature vanishes at zero.
+                 // The constraint sum(lambda_i * x_i) = 0 makes it vanish at
+                 // the last knot as well. The unique interpolant is therefore
+                 // the natural cubic spline, with a linear right extension.
+                 spline_ = ext::make_shared<CubicNaturalSpline>(x_.begin(), x_.end(), y_.begin());
+                 lastSlope_ = spline_->derivative(x_.back());
              }
+
              Real value(Real x) const override {
-                 QL_REQUIRE(p_ != Null<Real>(), "failed to calibrate lambda");
                  x = x * x_mul_ + x_offset_;
-                 Real l = lambdas_[0] * x;
-                 Real b = 0;
-                 for (Size i=0; i<n_ && x_[i]<x; ++i) {
-                     b += lambdas_[i+1] * std::pow(x - x_[i], 3);
-                 }
-                 l += (b - p_ * std::pow(x, 3)) / 6.0;
-                 return (l - y_offset_) / y_mul_;
+                 Real y = x >= x_.back() ? y_.back() + (x - x_.back()) * lastSlope_ : (*spline_)(x, true);
+                 return (y - y_offset_) / y_mul_;
              }
              Real primitive(Real x) const override {
                  QL_FAIL("QuadraticInterpolation primitive is not implemented");
              }
              Real derivative(Real x) const override {
-                 QL_REQUIRE(p_ != 0.0, "failed to calibrate lambda");
                  x = x * x_mul_ + x_offset_;
-                 Real l = lambdas_[0];
-                 Real b = 0;
-                 for (Size i=0; i<n_ && x_[i]<x; ++i) {
-                     b += lambdas_[i+1] * std::pow(x - x_[i], 2);
-                 }
-                 l += (b - p_ * std::pow(x, 2)) / 2.0;
-                 return l / y_mul_;
+                 return (x >= x_.back() ? lastSlope_ : spline_->derivative(x, true)) * x_mul_ / y_mul_;
              }
              Real secondDerivative(Real x) const override {
-                 QL_REQUIRE(p_ != 0.0, "failed to calibrate lambda");
                  x = x * x_mul_ + x_offset_;
-                 Real l = 0;
-                 Real b = 0;
-                 for (Size i=0; i<n_ && x_[i]<x; ++i) {
-                     b += lambdas_[i+1] * (x - x_[i]);
-                 }
-                 l += (b - p_* x);
-                 return l / y_mul_;;
+                 return x >= x_.back() ? 0.0 : spline_->secondDerivative(x, true) * x_mul_ * x_mul_ / y_mul_;
              }
            private:
-             const Size n_;
-             Real p_;
-             Real x_mul_;
-             Real x_offset_;
-             Real y_mul_;
-             Real y_offset_;
-             std::vector<Real> x_;
-             std::vector<Real> y_;
-             std::vector<Real> lambdas_;
+             Real x_mul_, x_offset_, y_mul_, y_offset_;
+             std::vector<Real> x_, y_;
+             ext::shared_ptr<CubicNaturalSpline> spline_;
+             Real lastSlope_;
+
          };
 
      }

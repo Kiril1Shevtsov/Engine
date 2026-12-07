@@ -141,7 +141,8 @@ template <template <typename> typename CurveType>
 QuantLib::ext::shared_ptr<YieldTermStructure>
 buildYieldCurve(YieldCurve::InterpolationMethod interpolationMethod,
                 YieldCurve::ExtrapolationMethod extrapolationMethod, const bool excludeT0, Size n,
-                const std::vector<Date>& dates, const std::vector<DiscountFactor>& data, const DayCounter& dayCounter) {
+                const std::vector<Date>& dates, const std::vector<DiscountFactor>& data, const DayCounter& dayCounter,
+                bool discountFactors = false) {
 
     QuantLib::ext::shared_ptr<YieldTermStructure> yieldts;
 
@@ -172,12 +173,16 @@ buildYieldCurve(YieldCurve::InterpolationMethod interpolationMethod,
                                                               extrapolation, excludeT0));
         break;
     case YieldCurve::InterpolationMethod::Quadratic:
-        yieldts.reset(new CurveType<QuantExt::Quadratic>(dates, data, dayCounter, QuantExt::Quadratic(1, 0, 1, 0, 1),
-                                                         extrapolation, excludeT0));
+        // A missing time-zero discount pillar represents D(0) = 1, not 0.
+        yieldts.reset(new CurveType<QuantExt::Quadratic>(
+            dates, data, dayCounter,
+            discountFactors ? QuantExt::Quadratic(1, 0, 1, -1) : QuantExt::Quadratic(1, 0, 1, 0, 1),
+            extrapolation, excludeT0));
         break;
     case YieldCurve::InterpolationMethod::LogQuadratic:
         yieldts.reset(new CurveType<QuantExt::LogQuadratic>(
-            dates, data, dayCounter, QuantExt::LogQuadratic(1, 0, -1, 0, 1), extrapolation, excludeT0));
+            dates, data, dayCounter, QuantExt::LogQuadratic(1, 0, -1, 0, discountFactors ? 0 : 1),
+            extrapolation, excludeT0));
         break;
     case YieldCurve::InterpolationMethod::Hermite:
         yieldts.reset(new CurveType<QuantLib::Cubic>(dates, data, dayCounter, Cubic(CubicInterpolation::Parabolic),
@@ -294,7 +299,7 @@ discountcurve(const vector<Date>& dates, const vector<DiscountFactor>& dfs, cons
               YieldCurve::InterpolationMethod interpolationMethod, YieldCurve::ExtrapolationMethod extrapolationMethod,
               bool excludeT0, Size n) {
     return buildYieldCurve<InterpolatedDiscountCurve>(interpolationMethod, extrapolationMethod, excludeT0, n, dates,
-                                                      dfs, dayCounter);
+                                                      dfs, dayCounter, true);
 }
 
 QuantLib::ext::shared_ptr<YieldTermStructure> forwardcurve(const vector<Date>& dates, const vector<Rate>& forwards,
@@ -957,10 +962,10 @@ YieldCurve::buildPiecewiseCurve(const std::size_t index, const std::size_t mixed
                        CubicInterpolation::SecondDerivative, 0.0))
             break;
         case InterpolationMethod::Quadratic:
-            PWYC(Discount, QuantExt::Quadratic, QuantExt::Quadratic(1, 0, 1, 0, 1))
+            PWYC(Discount, QuantExt::Quadratic, QuantExt::Quadratic(1, 0, 1, -1))
             break;
         case InterpolationMethod::LogQuadratic:
-            PWYC(Discount, QuantExt::LogQuadratic, QuantExt::LogQuadratic(1, 0, -1, 0, 1))
+            PWYC(Discount, QuantExt::LogQuadratic, QuantExt::LogQuadratic(1, 0, -1))
             break;
         case InterpolationMethod::LogNaturalCubic:
             PWYC(Discount, LogCubic, LogCubic(CubicInterpolation::Kruger, true))

@@ -699,6 +699,22 @@ BOOST_DATA_TEST_CASE(testMmFirstFutureDateVsValuationDate, bdata::make(mmFutureC
     }
 }
 
+BOOST_AUTO_TEST_CASE(testQuadraticDiscountCurveOrigin) {
+    const Date today(30, December, 2020);
+    const std::vector<Date> dates{today, today + 365, today + 730};
+    const auto curve = discountcurve(dates, {1.0, 0.98, 0.96}, Actual365Fixed(),
+                                     YieldCurve::InterpolationMethod::Quadratic);
+    BOOST_CHECK_EQUAL(curve->discount(today), 1.0);
+    BOOST_CHECK_SMALL(curve->discount(0.5) - 0.99, 1.0e-13);
+    // Omitting time zero at the curve level must not also omit the first quote.
+    for (const auto method : {YieldCurve::InterpolationMethod::Quadratic,
+                              YieldCurve::InterpolationMethod::LogQuadratic}) {
+        const auto excluded = discountcurve(dates, {1.0, 0.94, 0.98}, Actual365Fixed(), method,
+                                            YieldCurve::ExtrapolationMethod::ContinuousForward, true);
+        BOOST_CHECK_SMALL(excluded->discount(dates[1]) - 0.94, 1.0e-13);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(testQuadraticInterpolation) {
 
     Date asof(24, Mar, 2020);
